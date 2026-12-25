@@ -1,6 +1,8 @@
 import jwt from 'jsonwebtoken';
 import CallSignal from '../models/CallSignal.js';
 import DeviceSession from '../models/DeviceSession.js';
+import Group from '../models/Group.js';
+import Message from '../models/Message.js';
 import User from '../models/User.js';
 import { createNotification } from '../services/notificationService.js';
 import { notifyUser } from '../services/pushService.js';
@@ -8,6 +10,191 @@ import { canUserInviteToCall, isSealedEnvelope } from '../utils/callEnvelope.js'
 import { canRelayLiveSignal } from '../utils/liveAccess.js';
 import { canViewerSeeUserOnline } from '../utils/presencePrivacy.js';
 const onlineUsers = new Map(); // userId -> Set(socketId)
+const chatCanvasSessions = new Map();
+const CANVAS_SESSION_IDLE_MS = 5 * 60_000;
+const CANVAS_MAX_STROKES = 250;
+const CANVAS_MAX_POINTS = 30_000;
+const CANVAS_MAX_POINTS_PER_STROKE = 1_600;
+const CANVAS_MAX_POINTS_PER_BATCH = 64;
+
+function validCanvasId(value) {
+  return typeof value === 'string' && /^[\da-f]{24}$/i.test(value);
+}
+
+function canMessageBetween(sender, recipient) {
+  const recipientFriends = recipient.friends || [];
+  if (sender.moderation?.status === 'restricted' && !recipientFriends.some((id) => String(id) === String(sender._id))) {
+    return false;
+  }
+  const policy = recipient.privacy?.whoCanMessage || 'everyone';
+  if (policy === 'everyone') return true;
+  if (recipientFriends.some((id) => String(id) === String(sender._id))) return true;
+  if (policy !== 'friendsOfFriends') return false;
+  const senderFriends = new Set((sender.friends || []).map(String));
+  return recipientFriends.some((id) => senderFriends.has(String(id)));
+}
+
+async function authorizeChatCanvas(userId, conversationType, conversationId) {
+  if (!validCanvasId(conversationId) || !['dm', 'group'].includes(conversationType)) return null;
+  if (conversationType === 'group') {
+    const group = await Group.findById(conversationId).select('members');
+    if (!group?.isMember(userId)) return null;
+    return { key: `group:${String(group._id)}`, room: `draw-together:group:${String(group._id)}` };
+  }
+
+  const peerId = String(conversationId);
+  const users = await User.find({ _id: { $in: [userId, peerId] } })
+    .select('friends blockedUsers privacy moderation')
+    .lean();
+  const currentUser = users.find((entry) => String(entry._id) === String(userId));
+  const peer = users.find((entry) => String(entry._id) === peerId);
+  if (!currentUser || !peer) return null;
+  if (
+    (currentUser.blockedUsers || []).some((id) => String(id) === peerId) ||
+    (peer.blockedUsers || []).some((id) => String(id) === String(userId))
+  ) {
+    return null;
+  }
+
+  const hasConversationHistory =
+    peerId === String(userId) ||
+    (await Message.exists({
+      group: { $exists: false },
+      $or: [
+        { from: userId, to: peerId },
+        { from: peerId, to: userId },
+      ],
+    }));
+  if (
+    !hasConversationHistory &&
+    (!canMessageBetween(currentUser, peer) || !canMessageBetween(peer, currentUser))
+  ) {
+    return null;
+  }
+  const pair = [String(userId), peerId].sort().join(':');
+  return { key: `dm:${pair}`, room: `draw-together:dm:${pair}` };
+}
+
+function canvasParticipants(session) {
+  const participants = new Map();
+  for (const [socketId, userId] of session.participants) {
+    const participant = participants.get(userId) || { id: userId, name: session.names.get(userId) || 'Participant', isDrawing: false };
+    participant.isDrawing ||= [...session.active.values()].some((stroke) => stroke.userId === userId && stroke.socketId === socketId);
+    participants.set(userId, participant);
+  }
+  return [...participants.values()];
+}
+
+function emitCanvasParticipants(io, session) {
+  io.to(session.room).emit('canvas:chat:participants', canvasParticipants(session));
+}
+
+function pruneInactiveCanvasSessions() {
+  const now = Date.now();
+  for (const [sessionKey, session] of chatCanvasSessions) {
+    if (!session.participants.size && now - session.lastActive > CANVAS_SESSION_IDLE_MS) {
+      chatCanvasSessions.delete(sessionKey);
+    }
+  }
+}
+
+const canvasSessionCleanup = setInterval(pruneInactiveCanvasSessions, 60_000);
+canvasSessionCleanup.unref?.();
+
+function getCanvasSession(key, room) {
+  const now = Date.now();
+  pruneInactiveCanvasSessions();
+  let session = chatCanvasSessions.get(key);
+  if (!session) {
+    session = {
+      key,
+      room,
+      strokes: [],
+      active: new Map(),
+      participants: new Map(),
+      names: new Map(),
+      undoStack: [],
+      redoStack: [],
+      sequence: 0,
+      pointCount: 0,
+      lastActive: now,
+    };
+    chatCanvasSessions.set(key, session);
+  }
+  session.lastActive = now;
+  return session;
+}
+
+function finishCanvasStroke(io, session, strokeId) {
+  const active = session.active.get(strokeId);
+  if (!active) return null;
+  session.active.delete(strokeId);
+  if (active.stroke.points.length) {
+    active.stroke.complete = true;
+    session.undoStack.push(strokeId);
+    session.redoStack = [];
+  } else {
+    session.strokes = session.strokes.filter((stroke) => stroke.id !== strokeId);
+  }
+  const event = { strokeId, userId: active.userId, operationId: ++session.sequence };
+  io.to(session.room).emit('canvas:chat:stroke:end', { ...event, senderSocketId: active.socketId });
+  emitCanvasParticipants(io, session);
+  return event;
+}
+
+function leaveCanvasSession(io, socket) {
+  const key = socket.data?.chatCanvasKey;
+  if (!key) return;
+  const session = chatCanvasSessions.get(key);
+  socket.data.chatCanvasKey = null;
+  if (!session) return;
+  for (const [strokeId, active] of session.active) {
+    if (active.socketId === socket.id) finishCanvasStroke(io, session, strokeId);
+  }
+  session.participants.delete(socket.id);
+  const stillConnected = [...session.participants.values()].some((id) => id === socket.userId);
+  if (!stillConnected) session.names.delete(socket.userId);
+  session.lastActive = Date.now();
+  socket.leave(session.room);
+  emitCanvasParticipants(io, session);
+}
+
+export function revokeGroupCanvasAccess(io, groupId, userIds) {
+  if (!io || !validCanvasId(String(groupId))) return;
+  const removedIds = new Set((userIds || []).map(String));
+  const session = chatCanvasSessions.get(`group:${String(groupId)}`);
+  if (!session) return;
+  for (const [socketId, userId] of session.participants) {
+    if (!removedIds.has(userId)) continue;
+    const socket = io.sockets.sockets.get(socketId);
+    if (!socket) continue;
+    socket.emit('canvas:chat:revoked', { groupId: String(groupId) });
+    leaveCanvasSession(io, socket);
+  }
+}
+
+function validCanvasPoint(point) {
+  return (
+    point &&
+    Number.isFinite(point.x) &&
+    Number.isFinite(point.y) &&
+    point.x >= 0 &&
+    point.x <= 1 &&
+    point.y >= 0 &&
+    point.y <= 1
+  );
+}
+
+function canvasRateAllowed(socket) {
+  const now = Date.now();
+  const rate = socket.data.canvasRate;
+  if (!rate || now - rate.startedAt >= 1000) {
+    socket.data.canvasRate = { startedAt: now, count: 1 };
+    return true;
+  }
+  rate.count += 1;
+  return rate.count <= 100;
+}
 
 function setOnline(userId, socketId) {
   if (!onlineUsers.has(userId)) onlineUsers.set(userId, new Set());
@@ -194,6 +381,198 @@ export function attachSocket(io) {
       }
       if (!to) return;
       io.to(String(to)).emit('typing:stop', { from: userId });
+    });
+
+    function currentCanvasSession() {
+      const session = chatCanvasSessions.get(socket.data?.chatCanvasKey);
+      return session && session.participants.has(socket.id) ? session : null;
+    }
+
+    function rejectCanvasEvent(message, acknowledge) {
+      socket.emit('canvas:chat:error', { message });
+      acknowledge?.({ ok: false, error: message });
+    }
+
+    socket.on('canvas:chat:join', (payload = {}, acknowledge) => {
+      (async () => {
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          acknowledge?.({ ok: false, error: 'Invalid drawing conversation.' });
+          return;
+        }
+        const access = await authorizeChatCanvas(userId, payload.conversationType, payload.conversationId);
+        if (!access) {
+          acknowledge?.({ ok: false, error: 'You are not allowed to use Draw Together in this conversation.' });
+          return;
+        }
+        if (socket.data.chatCanvasKey !== access.key) leaveCanvasSession(io, socket);
+        const session = getCanvasSession(access.key, access.room);
+        if (!session.participants.has(socket.id)) {
+          socket.join(session.room);
+          session.participants.set(socket.id, userId);
+        }
+        const profile = await User.findById(userId).select('username').lean();
+        session.names.set(userId, profile?.username || 'Participant');
+        session.lastActive = Date.now();
+        socket.data.chatCanvasKey = access.key;
+        emitCanvasParticipants(io, session);
+        acknowledge?.({
+          ok: true,
+          strokes: session.strokes,
+          undoStack: session.undoStack,
+          redoStack: session.redoStack,
+          participants: canvasParticipants(session),
+        });
+      })().catch((error) => {
+        console.error('Draw Together join failed:', error.message);
+        acknowledge?.({ ok: false, error: 'Could not join this drawing session.' });
+      });
+    });
+
+    socket.on('canvas:chat:leave', () => leaveCanvasSession(io, socket));
+
+    socket.on('canvas:chat:stroke:start', (payload = {}, acknowledge) => {
+      const session = currentCanvasSession();
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return rejectCanvasEvent('Invalid drawing stroke.', acknowledge);
+      }
+      const { strokeId, tool, color, size, point } = payload;
+      if (!session) return rejectCanvasEvent('Join the conversation canvas before drawing.', acknowledge);
+      if (!canvasRateAllowed(socket)) return rejectCanvasEvent('Drawing too quickly. Please slow down.', acknowledge);
+      if (
+        typeof strokeId !== 'string' ||
+        !/^[\w:-]{8,100}$/.test(strokeId) ||
+        !['pen', 'eraser'].includes(tool) ||
+        typeof color !== 'string' ||
+        !/^#[\da-f]{6}$/i.test(color) ||
+        !Number.isFinite(size) ||
+        size < 0.002 ||
+        size > 0.06 ||
+        !validCanvasPoint(point)
+      ) {
+        return rejectCanvasEvent('Invalid drawing stroke.', acknowledge);
+      }
+      if (
+        session.strokes.length >= CANVAS_MAX_STROKES ||
+        session.pointCount >= CANVAS_MAX_POINTS ||
+        session.strokes.some((stroke) => stroke.id === strokeId) ||
+        [...session.active.values()].filter((stroke) => stroke.socketId === socket.id).length >= 5
+      ) {
+        return rejectCanvasEvent('The canvas has reached its current drawing limit.', acknowledge);
+      }
+      const stroke = {
+        id: strokeId,
+        userId,
+        tool,
+        color: color.toLowerCase(),
+        size,
+        points: [point],
+        complete: false,
+        active: true,
+        operationId: ++session.sequence,
+      };
+      session.strokes.push(stroke);
+      session.active.set(strokeId, { socketId: socket.id, userId, stroke });
+      session.pointCount += 1;
+      session.redoStack = [];
+      session.lastActive = Date.now();
+      io.to(session.room).emit('canvas:chat:stroke:start', {
+        stroke: { ...stroke, points: [point] },
+        senderSocketId: socket.id,
+      });
+      emitCanvasParticipants(io, session);
+      acknowledge?.({ ok: true });
+    });
+
+    socket.on('canvas:chat:stroke:points', (payload = {}) => {
+      const session = currentCanvasSession();
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return rejectCanvasEvent('Invalid drawing points.');
+      }
+      const active = session?.active.get(payload.strokeId);
+      if (!session || !active || active.socketId !== socket.id) {
+        return rejectCanvasEvent('Drawing stroke is no longer active.');
+      }
+      if (!canvasRateAllowed(socket)) return rejectCanvasEvent('Drawing too quickly. Please slow down.');
+      const { points } = payload;
+      if (
+        !Array.isArray(points) ||
+        points.length < 1 ||
+        points.length > CANVAS_MAX_POINTS_PER_BATCH ||
+        points.some((point) => !validCanvasPoint(point)) ||
+        active.stroke.points.length + points.length > CANVAS_MAX_POINTS_PER_STROKE ||
+        session.pointCount + points.length > CANVAS_MAX_POINTS
+      ) {
+        return rejectCanvasEvent('Invalid drawing points.');
+      }
+      active.stroke.points.push(...points);
+      active.stroke.operationId = ++session.sequence;
+      session.pointCount += points.length;
+      session.lastActive = Date.now();
+      io.to(session.room).emit('canvas:chat:stroke:points', {
+        strokeId: active.stroke.id,
+        points,
+        operationId: active.stroke.operationId,
+        senderSocketId: socket.id,
+      });
+    });
+
+    socket.on('canvas:chat:stroke:end', (payload = {}) => {
+      const session = currentCanvasSession();
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return rejectCanvasEvent('Invalid drawing stroke.');
+      }
+      const active = session?.active.get(payload.strokeId);
+      if (!session || !active || active.socketId !== socket.id) {
+        return rejectCanvasEvent('Drawing stroke is no longer active.');
+      }
+      if (!canvasRateAllowed(socket)) return rejectCanvasEvent('Drawing too quickly. Please slow down.');
+      session.lastActive = Date.now();
+      finishCanvasStroke(io, session, payload.strokeId);
+    });
+
+    socket.on('canvas:chat:undo', () => {
+      const session = currentCanvasSession();
+      if (!session || !canvasRateAllowed(socket)) return;
+      while (session.undoStack.length) {
+        const strokeId = session.undoStack.pop();
+        const stroke = session.strokes.find((entry) => entry.id === strokeId);
+        if (!stroke?.active) continue;
+        stroke.active = false;
+        session.redoStack.push(strokeId);
+        const operationId = ++session.sequence;
+        session.lastActive = Date.now();
+        io.to(session.room).emit('canvas:chat:undo', { strokeId, operationId });
+        return;
+      }
+    });
+
+    socket.on('canvas:chat:redo', () => {
+      const session = currentCanvasSession();
+      if (!session || !canvasRateAllowed(socket)) return;
+      while (session.redoStack.length) {
+        const strokeId = session.redoStack.pop();
+        const stroke = session.strokes.find((entry) => entry.id === strokeId);
+        if (!stroke || stroke.active) continue;
+        stroke.active = true;
+        session.undoStack.push(strokeId);
+        const operationId = ++session.sequence;
+        session.lastActive = Date.now();
+        io.to(session.room).emit('canvas:chat:redo', { strokeId, operationId });
+        return;
+      }
+    });
+
+    socket.on('canvas:chat:clear', () => {
+      const session = currentCanvasSession();
+      if (!session || !canvasRateAllowed(socket)) return;
+      session.active.clear();
+      session.strokes = [];
+      session.undoStack = [];
+      session.redoStack = [];
+      session.pointCount = 0;
+      session.lastActive = Date.now();
+      io.to(session.room).emit('canvas:chat:clear', { operationId: ++session.sequence });
+      emitCanvasParticipants(io, session);
     });
 
     socket.on('privacy:typing-indicator', ({ enabled } = {}) => {
@@ -425,6 +804,7 @@ export function attachSocket(io) {
     });
 
     socket.on('disconnect', async () => {
+      leaveCanvasSession(io, socket);
       socket.leave(userId);
       const wentOffline = setOffline(userId, socket.id);
       if (wentOffline) {
